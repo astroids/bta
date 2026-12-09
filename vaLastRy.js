@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 211;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 219;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -104,7 +104,7 @@ twitch-videoad.js text/javascript
         scope.BackupSwapFirst = true;// On ad detect, immediately swap to a backup player-type m3u8 (TTV-AB-style). Avoids MediaSource mixing from strip activity — fewer loading circles in field. Cost: extra fetches on every ad break. Default on; set twitchAdSolutions_backupSwapFirst=false to disable.
         scope.EarlyAdRelease = true;// Default on since v68.5.81 (opt out: twitchAdSolutions_earlyAdRelease=false): once Twitch's live marker is in and 2 live segments follow the held ad block, drop the block from the served playlist and raise MEDIA-SEQUENCE to match, as Twitch does ~30s later
         scope.EarlyReleaseSkipReload = true;// Default on since v68.5.84 (opt out: twitchAdSolutions_earlyReleaseSkipReload=false; needs EarlyAdRelease): after a break whose main playlist was released, skip the end-of-break hard reload; the page reloads after all if playback has not resumed 4s later
-        scope.BackupTokensSignedOut = false;// Opt-in (twitchAdSolutions_backupTokensSignedOut=true): request BACKUP stream tokens without the login (no Authorization, Client-Integrity or Client-Session-Id, and a separate random X-Device-Id), as vaft did by accident until v68.5.29 and jackboykin/changeover b71972f does on purpose, on the claim that a signed-in account's ad break follows every token minted with its login (#338, #370). The page's own stream and the ad-tracking events stay signed in
+        scope.BackupTokensSignedOut = true;// Default on since 68.5.126 / 715.0.87 (opt out: twitchAdSolutions_backupTokensSignedOut=false): request BACKUP stream tokens without the login (no Authorization, Client-Integrity or Client-Session-Id, and a separate random X-Device-Id), as vaft did by accident until v68.5.29. On 2026-12-09 a signed-in viewer with it on got a clean full-quality site backup at once on two breaks, each backup given its own short ad rather than the account's break; signed-in without it, every backup had the main stream's ad (#338, #370). The page's own stream and the ad-tracking events stay signed in
         scope.SignedOutDeviceID = null;// The device ID sent with signed-out backup tokens: random, made on first use, kept for the worker's lifetime like a real signed-out viewer's
         scope.LiveMarkerBreakEnd = true;// Default on since v68.5.76 (opt out: twitchAdSolutions_liveMarkerBreakEnd=false): count a poll as clean once Twitch's live marker proves the stitched ads are over, instead of waiting ~30s for the held ad block to age out
         scope.DisableAdSpoofing = true;// Default OFF (was ON through v68.2.0). The always-100%-watched + audible + visible spoof beacon pattern may itself fingerprint as anomalous and trigger detection escalation (CSAI reaching the committed backup). Spoof-accepted does NOT prove not-fingerprinted. Opt in via twitchAdSolutions_disableAdSpoofing=false.
@@ -473,6 +473,7 @@ twitch-videoad.js text/javascript
                     ${describeVariant.toString()}
                     ${noteBackupCommit.toString()}
                     ${describeReleaseJump.toString()}
+                    ${describeBackupSwitch.toString()}
                     ${fetchWithTimeout.toString()}
                     ${removeClientSideAdSlotMarkers.toString()}
                     ${processM3U8.toString()}
@@ -2003,6 +2004,57 @@ twitch-videoad.js text/javascript
     // program time (PROGRAM-DATE-TIME), MEDIA-SEQUENCE, and Twitch's stream time (TWITCH-ELAPSED-SECS).
     // After a 360p-backup break the player has been seen frozen in a ~26s buffer hole right after this
     // switch. Returns text, or '' when either playlist has no segments. Worker-serialized.
+    function describeBackupSwitch(mainText, backupText) {
+        // How a backup's segment numbering lines up with main's, by Twitch's clock (PROGRAM-DATE-TIME): the player goes on
+        // by number, so an offset means it skips or repeats that many segments. Measured on main's newest listed segment,
+        // not on what the player holds: in low latency it may already be loading main's prefetch hints, which the ad
+        // break's strip removes, so their count is reported too. Text, never throws.
+        try {
+            const read = (t) => {
+                const segs = [];
+                let prefetch = 0;
+                if (typeof t !== 'string') { return { segs, prefetch }; }
+                const lines = t.split('\n');
+                let seq = NaN, pdt = NaN;
+                for (let i = 0; i < lines.length; i++) {
+                    const l = lines[i].trim();
+                    if (l.startsWith('#EXT-X-MEDIA-SEQUENCE:')) { seq = Number(l.slice(22)); }
+                    else if (l.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) { pdt = Date.parse(l.slice(25)); }
+                    else if (l.startsWith('#EXT-X-TWITCH-PREFETCH:')) { prefetch++; }
+                    else if (l.startsWith('#EXTINF:')) {
+                        segs.push({ seq: Number.isFinite(seq) ? seq + segs.length : NaN, start: pdt });
+                        pdt = NaN;
+                    }
+                }
+                return { segs, prefetch };
+            };
+            const m = read(mainText), b = read(backupText);
+            if (!m.segs.length || !b.segs.length) { return ''; }
+            const last = m.segs[m.segs.length - 1];
+            if (!Number.isFinite(last.seq) || !Number.isFinite(last.start)) { return ''; }
+            const parts = [];
+            // The nearest backup segment by start time: sessions' clocks can differ by a fraction of a segment, so an exact
+            // match would lose the offset exactly when it is least obvious.
+            let near = null;
+            for (let i = 0; i < b.segs.length; i++) {
+                const s = b.segs[i];
+                if (Number.isFinite(s.start) && Number.isFinite(s.seq) && (!near || Math.abs(s.start - last.start) < Math.abs(near.start - last.start))) { near = s; }
+            }
+            if (!near) { return ''; }
+            const apartMs = near.start - last.start;
+            const off = near.seq - last.seq;
+            const when = Math.abs(apartMs) < 100 ? 'starting with it' : 'starting ' + (Math.abs(apartMs) / 1000).toFixed(1) + 's ' + (apartMs > 0 ? 'after' : 'before') + ' it';
+            if (Math.abs(apartMs) <= 1000) {
+                parts.push('main\'s #' + last.seq + ' is the backup\'s #' + near.seq + ' by time (' + when + '), so the numbering ' + (off === 0 ? 'lines up' : 'is ' + Math.abs(off) + ' segment(s) ' + (off > 0 ? 'ahead' : 'behind') + ' on the backup'));
+            } else {
+                parts.push('no backup segment is within 1s of main\'s #' + last.seq + ': the nearest is #' + near.seq + ', ' + when + ' (the backup lists #' + b.segs[0].seq + '-#' + b.segs[b.segs.length - 1].seq + ')');
+            }
+            parts.push('main listed ' + m.prefetch + ' prefetch hint(s) beyond it');
+            return parts.join('; ');
+        } catch (e) {
+            return '';
+        }
+    }
     function describeReleaseJump(fromText, toText) {
         const read = (t) => {
             if (typeof t !== 'string') { return null; }
@@ -2599,7 +2651,7 @@ twitch-videoad.js text/javascript
             // (SSAI-uniform signal). Saves ~1.5s of probe buffering. Periodic re-probe every
             // Nth consecutive fast-autoplay win catches channel recovery (Twitch reversing
             // universal CSAI delivery) — without it, channel stays on 360p for the session.
-            if (!holdingLastResort && !heldAutoplayTriedLast && FastAutoplayFirstTry && streamInfo.LastBreakUsedEscapeHatch && PreferLowQualityBackup) {
+            if (!holdingLastResort && !heldAutoplayTriedLast && FastAutoplayFirstTry && streamInfo.LastBreakUsedEscapeHatch && PreferLowQualityBackup && !(streamInfo.MainHeldForAdsAt > 0)) {// main held: no search worth reordering
                 const FastAutoplayReprobeInterval = 5;
                 const consecutive = streamInfo.FastAutoplayConsecutive || 0;
                 if (consecutive >= FastAutoplayReprobeInterval) {
@@ -2686,6 +2738,7 @@ twitch-videoad.js text/javascript
             // full search, the backup hold's rhythm. Set only on AVC streams, so isEnhanced needs no test here.
             const holdingMain = streamInfo.MainHeldForAdsAt > 0 && (Date.now() - streamInfo.MainHeldForAdsAt) < 20000;
             if (holdingMain) { playerTypesToTry.length = 0; }
+            let freezeSwitch = null;// a clean type found during a freeze, reported once the commit is final
             for (let playerTypeIndex = 0; !backupM3u8 && playerTypeIndex < playerTypesToTry.length; playerTypeIndex++) {
                 const playerType = playerTypesToTry[playerTypeIndex];
                 const realPlayerType = playerType.replace('-CACHED', '');
@@ -2779,26 +2832,29 @@ twitch-videoad.js text/javascript
                                     // markers ~30s after the ad, and once its live marker has 2 live segments behind the block, the early
                                     // release below drops the block from the served playlist, as it does for main (68.5.118).
                                     const backupHasAds = hasAdTags(m3u8Text) && !(EarlyAdRelease && IsAdStrippingEnabled && getLiveMarkerAdOver(m3u8Text, 2).over);
+                                    // A clean backup dated more than 20s behind main is passed over like an ad-laden one, so the
+                                    // search goes on to the next type instead of committing it and then holding main for the rest
+                                    // of the break over one stale session (the check before the commit, 68.5.127). AVC with
+                                    // stripping only, as that check is: elsewhere main cannot be held.
+                                    let backupBehindMs = 0;
+                                    if (!backupHasAds && !isEnhanced && IsAdStrippingEnabled) {
+                                        const mainEdgeAt = getPlaylistEdgeMs(textStr);
+                                        const backupEdgeAt = getPlaylistEdgeMs(m3u8Text);
+                                        if (mainEdgeAt > 0 && backupEdgeAt > 0) { backupBehindMs = mainEdgeAt - backupEdgeAt; }
+                                    }
+                                    const backupUsable = !backupHasAds && !(backupBehindMs > 20000);
+                                    if (!backupHasAds && !backupUsable && !streamInfo.BreakCommitNotes.has('behind:' + playerType)) {
+                                        streamInfo.BreakCommitNotes.add('behind:' + playerType);
+                                        console.log('[AD DEBUG] Backup stream (' + playerType + ') has no ad but runs ' + (backupBehindMs / 1000).toFixed(1) + 's behind main — trying the next type');
+                                    }
                                     if (playerType == FallbackPlayerType) {
                                         fallbackM3u8 = m3u8Text;
                                         fallbackHasAds = backupHasAds;
                                     }
-                                    if ((!backupHasAds && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && playerTypeIndex >= playerTypesToTry.length - 1)) {
-                                        if ((streamInfo.ConsecutiveAllStrippedPolls || 0) >= 1 && !backupHasAds) {
-                                            const prevType = streamInfo.LastCommittedBackupPlayerType;
-                                            if (prevType && prevType !== playerType) {
-                                                console.log('[AD DEBUG] Cycle switched to different clean type (' + playerType + ', was ' + prevType + ') during freeze — recovered without reload');
-                                                // Only mark as cycle-rescued when we ACTUALLY switched player types.
-                                                // Natural recovery (same type became clean) still needs the end-of-break
-                                                // reload to refresh the player buffer — skipping it leaves the player
-                                                // stuck with low buffer and the buffer monitor unable to recover.
-                                                streamInfo.CycleRescuedThisBreak = true;
-                                            } else {
-                                                if (!streamInfo.BreakCommitNotes.has('natural:' + playerType)) {// once per break per type: it repeats every clean poll of a freeze
-                                                    streamInfo.BreakCommitNotes.add('natural:' + playerType);
-                                                    console.log('[AD DEBUG] Same backup type (' + playerType + ') became clean during freeze — natural recovery');
-                                                }
-                                            }
+                                    if ((backupUsable && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && playerTypeIndex >= playerTypesToTry.length - 1)) {
+                                        if ((streamInfo.ConsecutiveAllStrippedPolls || 0) >= 1 && backupUsable) {
+                                            // Logged (and the rescue flag set) after the numbering check below, only if this backup is still served then.
+                                            freezeSwitch = { type: playerType, from: streamInfo.LastCommittedBackupPlayerType };
                                         }
                                         backupPlayerType = playerType;
                                         backupM3u8 = m3u8Text;
@@ -2980,14 +3036,38 @@ twitch-videoad.js text/javascript
             // handed it waits for numbers above the ones it already has: 2026-12-08, an embed session at 0-26
             // against main at 213 left the player paused 42s until a reload. Then main is kept and its own ad
             // blanked, so the numbering never jumps and the early release continues into live. Not on HEVC/AV1,
-            // where a blanked segment is error 4000. Backups that share main's numbering are never affected.
+            // where a blanked segment is error 4000. Backups that share main's numbering (within 10 either way) and are dated within 20s of it are never affected.
             if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced && IsAdStrippingEnabled) {
                 const mainSeqNow = parseInt((textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
                 const backupSeqNow = parseInt((backupM3u8.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
-                if (Number.isFinite(mainSeqNow) && Number.isFinite(backupSeqNow) && backupSeqNow < mainSeqNow - 10) {
+                const numberedBehind = Number.isFinite(mainSeqNow) && Number.isFinite(backupSeqNow) && backupSeqNow < mainSeqNow - 10;
+                // The same rule on Twitch's own clock (68.5.127 / 715.0.88): a backup whose newest segment is
+                // dated more than 20s before main's is behind live, whatever its numbering. The player lines
+                // the two up by stream time, so at the release it skips the gap: on 2026-12-09 a clean
+                // signed-out autoplay backup served a whole break, then the player jumped 63.6s forward
+                // (buffered 1541.4-1571.3, then 1634.9-1646.9) when main came back. Every other release
+                // switch logged lined up within 2.8-6.0s, so 20s is well clear of normal.
+                const mainEdgeMs = getPlaylistEdgeMs(textStr);
+                const backupEdgeMs = getPlaylistEdgeMs(backupM3u8);
+                const edgeBehindMs = mainEdgeMs > 0 && backupEdgeMs > 0 ? mainEdgeMs - backupEdgeMs : 0;
+                const edgeBehind = !numberedBehind && edgeBehindMs > 20000;
+                // And numbered far ahead (68.5.130 / 715.0.91): a main session opened during a pre-roll is numbered from 0,
+                // while signed-out backup sessions are numbered like a stream in progress, thousands higher, for the rest
+                // of the page session. Every switch then crosses that gap: on 2026-12-09 (sugarfree) the player froze 6.1s
+                // going onto such a backup and 29.9s coming back to main when it was held, until a reload. Compared on the
+                // newest segment of each, because main's MEDIA-SEQUENCE stands still through an ad while a backup's moves on.
+                const mainEndNow = mainSeqNow + (textStr.match(/^#EXTINF:/gm) || []).length;
+                const backupEndNow = backupSeqNow + (backupM3u8.match(/^#EXTINF:/gm) || []).length;
+                const numberedAhead = !numberedBehind && !edgeBehind && Number.isFinite(mainEndNow) && Number.isFinite(backupEndNow) && backupEndNow > mainEndNow + 10;
+                if (numberedBehind || edgeBehind || numberedAhead) {
                     if (!streamInfo.BreakCommitNotes.has('mainheld')) {
                         streamInfo.BreakCommitNotes.add('mainheld');
-                        console.log('[AD DEBUG] Holding the main stream through the ad: the ' + backupPlayerType + ' backup is a separate session numbered from segment ' + backupSeqNow + ', main is at ' + mainSeqNow + ', and a player switched to it would wait for segments it already has'
+                        console.log('[AD DEBUG] Holding the main stream through the ad: the ' + backupPlayerType + ' backup '
+                            + (numberedBehind
+                                ? 'is a separate session numbered from segment ' + backupSeqNow + ', main is at ' + mainSeqNow + ', and a player switched to it would wait for segments it already has'
+                                : numberedAhead
+                                    ? 'is numbered far ahead of main (its newest segment #' + backupEndNow + ', main\'s #' + mainEndNow + '), and a player switched to it and back would wait for segments it already has'
+                                    : 'runs ' + (edgeBehindMs / 1000).toFixed(1) + 's behind main (newest segment dated that much earlier), and the player would skip that much of the stream when main returns')
                             + (streamInfo.AdBreakStartedAt ? ' (' + ((Date.now() - streamInfo.AdBreakStartedAt) / 1000).toFixed(1) + 's into the break)' : ''));
                     }
                     streamInfo.MainHeldForAdsAt = Date.now();
@@ -3000,9 +3080,25 @@ twitch-videoad.js text/javascript
                 }
             }
             if (backupM3u8) { streamInfo.MainHeldForAdsAt = 0; }
+            if (freezeSwitch && backupM3u8 && backupPlayerType === freezeSwitch.type) {
+                const prevType = freezeSwitch.from;
+                if (prevType && prevType !== backupPlayerType) {
+                    console.log('[AD DEBUG] Cycle switched to different clean type (' + backupPlayerType + ', was ' + prevType + ') during freeze — recovered without reload');
+                    // Only when we actually switched type: natural recovery still needs the end-of-break reload to refresh the buffer.
+                    streamInfo.CycleRescuedThisBreak = true;
+                } else if (!streamInfo.BreakCommitNotes.has('natural:' + backupPlayerType)) {// once per break per type: it repeats every clean poll of a freeze
+                    streamInfo.BreakCommitNotes.add('natural:' + backupPlayerType);
+                    console.log('[AD DEBUG] Same backup type (' + backupPlayerType + ') became clean during freeze — natural recovery');
+                }
+            }
             if (backupM3u8 && streamInfo.IsShowingAd) {
                 if (!holdingLastResort && streamInfo.AllBackupsAdLadenAt > 0 && !backupCommitHasAds) {
                     streamInfo.AllBackupsAdLadenAt = 0;
+                }
+                if (!streamInfo.BreakCommitNotes.has('switchin')) {// the first move off main this break: where the player lands
+                    streamInfo.BreakCommitNotes.add('switchin');
+                    const switchNote = describeBackupSwitch(textStr, backupM3u8);
+                    if (switchNote) { console.log('[AD DEBUG] Switch from main to the ' + backupPlayerType + ' backup — ' + switchNote); }
                 }
                 textStr = backupM3u8;
                 streamInfo.LastCommittedBackupPlayerType = backupPlayerType;
@@ -3664,15 +3760,24 @@ twitch-videoad.js text/javascript
     const backgroundResumeState = {
         timers: [],
         chains: 0,// resume chains fired during the current hidden period
+        lastChainAt: 0,
         loggedGiveUp: false
     };
     const BackgroundResumeRetryDelaysMs = [150, 600, 1800, 4000];
     const BackgroundResumeMaxChains = 2;// paused-again strikes while hidden before treating it as deliberate
+    // A strike counts only within 60s of the last resume (68.5.132 / 715.0.93): a deliberate pause comes back right after
+    // it is resumed. On 2026-12-09 two pauses 35s after a break used up both strikes, the tab stayed hidden, and a pause
+    // 35 minutes later was taken for the viewer's own, leaving the stream paused until the viewer pressed play.
+    const BackgroundResumeStrikeWindowMs = 60000;
     function clearBackgroundResumeTimers() {
         for (const t of backgroundResumeState.timers) clearTimeout(t);
         backgroundResumeState.timers = [];
     }
     function scheduleBackgroundResume(video) {
+        if (backgroundResumeState.chains > 0 && Date.now() - backgroundResumeState.lastChainAt > BackgroundResumeStrikeWindowMs) {
+            backgroundResumeState.chains = 0;
+            backgroundResumeState.loggedGiveUp = false;
+        }
         if (backgroundResumeState.chains >= BackgroundResumeMaxChains) {
             if (!backgroundResumeState.loggedGiveUp) {
                 backgroundResumeState.loggedGiveUp = true;
@@ -3686,6 +3791,7 @@ twitch-videoad.js text/javascript
             return;
         }
         backgroundResumeState.chains++;
+        backgroundResumeState.lastChainAt = Date.now();
         clearBackgroundResumeTimers();
         console.log('[AD DEBUG] Twitch paused a hidden tab (ad-time background pause, issue #255) — resuming (chain ' + backgroundResumeState.chains + '/' + BackgroundResumeMaxChains + ')');
         playPlayer(video, 'hidden-tab pause');
@@ -3704,6 +3810,32 @@ twitch-videoad.js text/javascript
     // but it still spends the once-per-window reload budget, the wedge escalation and the reload
     // cooldown — so a brief drop can leave the break with nothing left to recover with by the time
     // the connection returns. Mirrors GosuDRM/TTV-AB 25.0.0.
+    // After the stall fix's pause/play, check the player plays again (68.5.129 / 715.0.90). On 2026-12-09 (6cyx, headless,
+    // signed out) segment downloads failed, the pause/play left the element paused at playhead 0, Twitch's player stopped
+    // with ErrorNetworkIO 17s later, and the stream stayed dead for 23 minutes: the stall check skips a paused player.
+    // Armed only by our own pause/play, so a pause by the viewer or by Twitch is never taken for a stopped player. One hard
+    // reload, at most once per 5 minutes. Not on iOS, where a reloaded element needs a tap to start anyway.
+    function checkStoppedAfterStallFix() {
+        clearTimeout(checkStoppedAfterStallFix.timer);
+        checkStoppedAfterStallFix.timer = setTimeout(() => {
+            try {
+                if (playerBufferState.userPauseIntent || playerBufferState.inAdBreak || iosSoftReload || isOfflineNow()) { return; }
+                if (Date.now() - (checkStoppedAfterStallFix.reloadedAt || 0) < 300000) { return; }
+                const pm = getPlayerAndState();
+                const player = pm && pm.player;
+                if (!player) { return; }
+                const video = player.getHTMLVideoElement?.();
+                let state = '';
+                try { state = String(player.getState?.() || ''); } catch {}
+                const paused = !!(video && video.paused && !video.ended);
+                if (!((paused && !isPlayerBufferingPause()) || state === 'Idle')) { return; }
+                checkStoppedAfterStallFix.reloadedAt = Date.now();
+                console.log('[AD DEBUG] Player still stopped 6s after the stall fix (' + (paused ? 'paused' : 'not paused') + ', state ' + (state || 'unknown') + ', readyState ' + (video ? video.readyState : 'n/a') + ') — hard reload');
+                doTwitchPlayerTask(false, true, 'early', true, true);
+                logRecoveryOutcome('Stopped-player reload', 6000);
+            } catch {}
+        }, 6000);
+    }
     function isOfflineNow() {
         try {
             if (DisableOfflineGuard || typeof navigator === 'undefined' || navigator.onLine !== false) { return false; }
@@ -3872,6 +4004,7 @@ twitch-videoad.js text/javascript
                                 const isPausePlay = escalateToReload ? false : !PlayerBufferingDoPlayerReload;
                                 const isReload = escalateToReload ? true : PlayerBufferingDoPlayerReload;
                                 doTwitchPlayerTask(isPausePlay, isReload);
+                                if (isPausePlay) { checkStoppedAfterStallFix(); }
                                 playerBufferState.lastFixTime = Date.now();
                                 playerBufferState.numSame = 0;
                                 if (escalateToReload) {
@@ -4060,7 +4193,18 @@ twitch-videoad.js text/javascript
                     playerBufferState.gapJumpStuckTicks = (playerBufferState.gapJumpStuckTicks || 0) + 1;
                 }
                 playerBufferState.gapJumpLastPosition = ct;
-                if (v && !v.paused && !v.ended && (playerBufferState.gapJumpStuckTicks || 0) >= 3 && (v.readyState ?? 4) < 3 && v.buffered && v.buffered.length > 1) {
+                // A playhead parked at the end of a buffered range with the next range at most 3s on cannot play
+                // on unless the player fills that hole, and switching to a backup leaves exactly that (2026-12-09:
+                // buffered 1305.3-1335.3 then 1337.3, playhead 1335.3, frozen 2.4s). Seek after one frozen tick
+                // there; anywhere else keep the 3-tick confirmation.
+                let gapAtPlayhead = false;
+                if (v && v.buffered && v.buffered.length > 1) {
+                    for (let i = 0; i < v.buffered.length - 1; i++) {
+                        const ahead = v.buffered.start(i + 1) - ct;
+                        if (Math.abs(v.buffered.end(i) - ct) < 0.3 && ahead > 0.25 && ahead <= 3) { gapAtPlayhead = true; break; }
+                    }
+                }
+                if (v && !v.paused && !v.ended && (playerBufferState.gapJumpStuckTicks || 0) >= (gapAtPlayhead ? 1 : 3) && (v.readyState ?? 4) < 3 && v.buffered && v.buffered.length > 1) {
                     for (let i = 0; i < v.buffered.length; i++) {
                         const gapStart = v.buffered.start(i);
                         if (gapStart > ct + 0.25) {
@@ -4506,7 +4650,13 @@ twitch-videoad.js text/javascript
                     if (p && typeof p.getState === 'function') { ps = ', player state ' + p.getState(); }
                 } catch {}
                 const who = isPlayerBufferingPause() ? ' by Twitch\'s player while buffering' : ', not by vaft';
-                console.log('[AD DEBUG] Video paused' + who + ' (#' + n + ') — ' + where + ', ' + brk + ', ' + el + ps);
+                let caller = '';
+                if (pauseCallState.el === video && now - pauseCallState.at < 1000) {
+                    caller = ', pause() called from ' + describePauseCaller(pauseCallState.stack, pauseCallState.own);
+                } else if (pauseCallState.installed) {
+                    caller = ', no pause() call from page script (the browser paused it)';
+                }
+                console.log('[AD DEBUG] Video paused' + who + ' (#' + n + ') — ' + where + ', ' + brk + ', ' + el + ps + caller);
                 return;
             }
             if (kind === 'play' && pauseLogState.pausedAt) {
@@ -4520,6 +4670,49 @@ twitch-videoad.js text/javascript
             }
         } catch {}
     }
+    // Who paused the <video> (68.5.133 / 715.0.94, log-only). On 2026-12-09 switching tabs paused the stream, and the log could
+    // not say by whom: Twitch's player still reported Playing. pause() is wrapped to record its caller's stack; a pause event
+    // with no call just before it was the browser's own (a background-media policy, a saver mode). Never throws.
+    const pauseCallState = { el: null, at: 0, stack: '', own: '', installed: false };
+    function stackFrameFiles(stack) {
+        const files = [];
+        for (const line of String(stack || '').split('\n')) {
+            const m = line.match(/((?:https?|chrome-extension|moz-extension|safari-web-extension):\/\/[^\s)@]+|\bVM\d+\b)/);
+            if (!m) { continue; }
+            const loc = m[1].replace(/[?#].*$/, '').replace(/(?::\d+)+$/, '');
+            const ext = loc.match(/^[a-z-]+-extension:\/\/([^/]+)/);
+            files.push(ext ? 'extension ' + ext[1] : (/^VM\d+$/.test(loc) ? loc + ' (a userscript or eval)' : loc.slice(loc.lastIndexOf('/') + 1) || loc));
+        }
+        return files;
+    }
+    function describePauseCaller(stack, own) {
+        try {
+            const out = [];
+            for (const f of stackFrameFiles(stack)) {
+                if (f === own || out.includes(f)) { continue; }
+                out.push(f);
+                if (out.length === 3) { break; }
+            }
+            return out.length ? out.join(' < ') : 'page script (no file in the stack)';
+        } catch {
+            return 'page script (unreadable stack)';
+        }
+    }
+    try {
+        if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype && typeof HTMLMediaElement.prototype.pause === 'function') {
+            const realPause = HTMLMediaElement.prototype.pause;
+            pauseCallState.own = stackFrameFiles(new Error().stack)[0] || '';
+            HTMLMediaElement.prototype.pause = maskAsNative(function() {
+                try {
+                    pauseCallState.el = this;
+                    pauseCallState.at = Date.now();
+                    pauseCallState.stack = new Error().stack || '';
+                } catch {}
+                return realPause.apply(this, arguments);
+            }, 'pause');
+            pauseCallState.installed = true;
+        }
+    } catch {}
     // The decoder's own view, for the freeze lines: frames decoded, dropped and corrupted on this element (totals
     // since it was created), and any media error (code 3 is a decode error). Main scope; never throws.
     function describeDecodeForLog(video) {
@@ -4966,7 +5159,7 @@ twitch-videoad.js text/javascript
         try { return localStorage.getItem('twitchAdSolutions_iosSoftReload') !== 'false'; } catch { return true; }
     })();
     // Pause/play or fully reload the Twitch player, preserving quality/volume settings
-    function doTwitchPlayerTask(isPausePlay, isReload, reloadKind, forceReload) {
+    function doTwitchPlayerTask(isPausePlay, isReload, reloadKind, forceReload, stoppedPlayer) {
         const playerAndState = getPlayerAndState();
         if (!playerAndState) {
             console.log('Could not find react root');
@@ -4992,11 +5185,15 @@ twitch-videoad.js text/javascript
                 }
                 return;
             }
-            // If WE recently called pause/play and player is still paused, retry play (stuck from autoplay policy or ad-state interference)
-            if (playerBufferState.weJustPaused && (Date.now() - playerBufferState.weJustPaused) < 10000) {
-                try { player.play()?.catch?.(() => {}); } catch {}
+            // stoppedPlayer: checkStoppedAfterStallFix saw a player stopped after our own pause/play, not paused by the viewer,
+            // and only its reload goes ahead here.
+            if (!stoppedPlayer) {
+                // If WE recently called pause/play and player is still paused, retry play (stuck from autoplay policy or ad-state interference)
+                if (playerBufferState.weJustPaused && (Date.now() - playerBufferState.weJustPaused) < 10000) {
+                    try { player.play()?.catch?.(() => {}); } catch {}
+                }
+                return;
             }
-            return;
         }
         if (!wasPaused) {
             playerBufferState.weJustPaused = 0;
@@ -5794,11 +5991,13 @@ twitch-videoad.js text/javascript
             console.log('[AD DEBUG] Background resume DISABLED via localStorage — a hidden-tab pause during ads stays paused until tab focus (A/B isolation)');
         }
         const lsBackupTokensSignedOut = localStorage.getItem('twitchAdSolutions_backupTokensSignedOut');
-        if (lsBackupTokensSignedOut === 'true') {
-            BackupTokensSignedOut = true;
-            console.log('[AD DEBUG] Backup tokens requested SIGNED OUT via localStorage — backup streams are requested without your login, integrity or session headers and with a separate device ID; your own stream is unchanged');
-        } else if (lsBackupTokensSignedOut !== null && lsBackupTokensSignedOut !== 'false') {
-            console.log('[AD DEBUG] twitchAdSolutions_backupTokensSignedOut is set to ' + JSON.stringify(lsBackupTokensSignedOut) + ' — ignored, so backup tokens stay signed in; set it to the exact string true to turn it on');
+        // Default on since 68.5.126 / 715.0.87. Only the exact string 'false' turns it off; 'true' (the old
+        // opt-in) is accepted silently, and anything else is reported and leaves it on.
+        if (lsBackupTokensSignedOut === 'false') {
+            BackupTokensSignedOut = false;
+            console.log('[AD DEBUG] Signed-out backup tokens DISABLED via localStorage — backup streams are requested with your page\'s login, session and device headers');
+        } else if (lsBackupTokensSignedOut !== null && lsBackupTokensSignedOut !== 'true') {
+            console.log('[AD DEBUG] twitchAdSolutions_backupTokensSignedOut is set to ' + JSON.stringify(lsBackupTokensSignedOut) + ' — stays ON; set it to the exact string false to turn it off');
         }
         const lsHideAdOverlay = localStorage.getItem('twitchAdSolutions_hideAdOverlay');
         if (lsHideAdOverlay === 'true') {
